@@ -118,3 +118,28 @@ For `watch` and `mr`.
 | `GITLAB_TOKEN` | Or the variable named in `publish.token_env` / `gitlab.token_env` |
 | `DOCPIPE_GIT_TOKEN` | `read_repository` on private source repos |
 | `DOCPIPE_WEB_TOKEN` | Access token for the [web UI](../usage/web-ui.md) |
+
+## Behind an OpenAI-compatible gateway (LiteLLM)
+
+An endpoint URL that **ends in `/v1`** is an OpenAI-compatible gateway, such as
+[LiteLLM](https://docs.litellm.ai/) in front of one or more Ollama servers. docpipe then uses
+`/v1/models` and `/v1/chat/completions` with `response_format: json_schema`, and sends the key
+as a Bearer token.
+
+```yaml
+llm:
+  endpoints: ["https://aigw.example.org/v1"]
+  api_key: ""            # or env DOCPIPE_API_KEY (preferred)
+```
+
+```bash
+DOCPIPE_OLLAMA_URL=https://aigw.example.org/v1
+DOCPIPE_API_KEY=sk-...
+```
+
+- `num_ctx` (from `num_ctx_buckets`) and `keep_alive` are sent along; LiteLLM's `ollama_chat`
+  provider hands them to Ollama.
+- `docpipe check` lists the gateway's models; the speed test and VRAM residency check only work
+  against Ollama itself, so they are skipped for a gateway.
+- `api_key` also works without `/v1`, as a Bearer token for an Ollama behind an auth proxy.
+
