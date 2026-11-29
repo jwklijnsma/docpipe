@@ -37,6 +37,9 @@ class LLMConfig:
     base_delay: float = 2.0
     ca_bundle: str | None = None
     parallel_per_endpoint: int = 1
+    # Bearer token for an Ollama behind an auth proxy, or the key of an OpenAI-compatible
+    # gateway (an endpoint URL ending in /v1, e.g. LiteLLM). Env: DOCPIPE_API_KEY.
+    api_key: str = ""
 
     def model_for(self, role: str) -> str:
         if role == "translator" and self.translator_model:
@@ -224,6 +227,8 @@ def load_config(path: str | None) -> Config:
         cfg.llm.endpoints = [u.strip() for u in url.split(",") if u.strip()]
     if model := os.environ.get("DOCPIPE_MODEL"):
         cfg.llm.model = model
+    if key := os.environ.get("DOCPIPE_API_KEY"):
+        cfg.llm.api_key = key
 
     names = [s.name for s in cfg.sources]
     dupes = {n for n in names if names.count(n) > 1}

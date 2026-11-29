@@ -8,6 +8,9 @@ Improvements over v1:
   * thread-safe least-busy endpoint picking with per-endpoint concurrency slots
   * 404/400 fail fast with an actionable message; network/5xx errors retry
   * reports real eval speed and model-load time from Ollama's own counters
+  * an endpoint URL ending in /v1 is an OpenAI-compatible gateway (LiteLLM in front of
+    one or more Ollama servers): /v1/models and /v1/chat/completions with
+    response_format json_schema; num_ctx/keep_alive are passed along to Ollama
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ import re
 import threading
 import time
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import requests
 
@@ -46,6 +50,11 @@ class _Endpoint:
     slots: threading.BoundedSemaphore
     busy: int = 0
 
+    @property
+    def openai(self) -> bool:
+        """URL ends in /v1: an OpenAI-compatible gateway (LiteLLM), not Ollama itself."""
+        return urlparse(self.url).path.rstrip("/").endswith("/v1")
+
 
 class LLM:
     def __init__(self, cfg: LLMConfig):
@@ -56,6 +65,8 @@ class LLM:
         ]
         self.session = requests.Session()
         self.session.verify = cfg.ca_bundle or True
+        if cfg.api_key:
+            self.session.headers["Authorization"] = f"Bearer {cfg.api_key}"
         self._lock = threading.Lock()
 
     # ----- sizing ------------------------------------------------------------
@@ -117,8 +128,18 @@ class LLM:
             try:
                 log.llm("Sending model request (attempt %d/%d) with %d tokens context",
                         attempt, self.cfg.max_attempts, num_ctx)
-                r = self.session.post(f"{ep.url}/api/chat", json=payload,
-                                      timeout=self.cfg.request_timeout)
+                if ep.openai:
+                    r = self.session.post(f"{ep.url}/chat/completions",
+                                          json=_openai_payload(payload),
+                                          timeout=self.cfg.request_timeout)
+                    if r.status_code in (401, 403):
+                        raise LLMError(f"{ep.url} refused the API key ({r.status_code}); "
+                                       "set llm.api_key or DOCPIPE_API_KEY")
+                    if r.status_code in (400, 404) and "model" in r.text.lower():
+                        raise ModelMissing(f"{ep.url} has no model {model!r}: {r.text[:200]}")
+                else:
+                    r = self.session.post(f"{ep.url}/api/chat", json=payload,
+                                          timeout=self.cfg.request_timeout)
                 if r.status_code == 404:
                     raise ModelMissing(
                         f"{ep.url} has no model {model!r}. On the server run "
@@ -127,7 +148,7 @@ class LLM:
                 if r.status_code == 400:
                     raise LLMError(f"{ep.url} rejected the request: {r.text[:300]}")
                 r.raise_for_status()
-                data = r.json()
+                data = _from_openai(r.json()) if ep.openai else r.json()
             except (ModelMissing, LLMError):
                 raise
             except (requests.RequestException, ValueError) as exc:
@@ -183,16 +204,23 @@ class LLM:
         problems: list[str] = []
         for ep in self.endpoints:
             try:
-                version = self.session.get(f"{ep.url}/api/version", timeout=15).json().get("version")
-                tags = self.session.get(f"{ep.url}/api/tags", timeout=15)
-                tags.raise_for_status()
+                if ep.openai:
+                    version = "OpenAI-compatible gateway"
+                    tags = self.session.get(f"{ep.url}/models", timeout=15)
+                    tags.raise_for_status()
+                    installed = {m["id"] for m in tags.json().get("data", [])}
+                else:
+                    version = self.session.get(f"{ep.url}/api/version", timeout=15).json().get("version")
+                    tags = self.session.get(f"{ep.url}/api/tags", timeout=15)
+                    tags.raise_for_status()
+                    installed = {m["name"] for m in tags.json().get("models", [])}
             except (requests.RequestException, ValueError) as exc:
                 problems.append(f"{ep.url}: unreachable ({exc})")
                 log.error("%s unreachable: %s", ep.url, exc)
                 continue
 
-            installed = {m["name"] for m in tags.json().get("models", [])}
-            log.success("%s reachable (Ollama %s), %d models installed", ep.url, version, len(installed))
+            log.success("%s reachable (%s), %d models available", ep.url,
+                        version if ep.openai else f"Ollama {version}", len(installed))
             for model in self.cfg.all_models():
                 if model in installed or f"{model}:latest" in installed:
                     log.success("  model %s present", model)
@@ -200,6 +228,11 @@ class LLM:
                     problems.append(f"{ep.url}: missing model {model!r} — run `ollama pull {model}`")
                     log.error("  model %s MISSING — run `ollama pull %s` on the server", model, model)
 
+            if ep.openai:
+                if benchmark:
+                    log.info("  gateway: benchmark and VRAM residency are checked on the "
+                             "Ollama servers behind it, not here")
+                continue
             if benchmark and not any(model in p for p in problems for model in [self.cfg.model]):
                 self._benchmark(ep, log)
                 self._report_residency(ep, log, problems)
@@ -240,3 +273,34 @@ class LLM:
                        "(very slow). Use a smaller quant, a smaller num_ctx bucket, or more GPUs.")
                 problems.append(msg)
                 log.warning("  %s", msg)
+
+
+def _openai_payload(payload: dict) -> dict:
+    """An Ollama /api/chat payload as an OpenAI chat completion for the gateway."""
+    opts = payload.get("options", {})
+    body = {
+        "model": payload["model"],
+        "messages": payload["messages"],
+        "stream": False,
+        "temperature": opts.get("temperature"),
+        "max_tokens": opts.get("num_predict"),
+        # Ollama options: LiteLLM's ollama_chat provider hands them to Ollama
+        "num_ctx": opts.get("num_ctx"),
+        "keep_alive": payload.get("keep_alive"),
+    }
+    if isinstance(payload.get("format"), dict):
+        body["response_format"] = {"type": "json_schema",
+                                   "json_schema": {"name": "result", "schema": payload["format"]}}
+    return body
+
+
+def _from_openai(data: dict) -> dict:
+    """An OpenAI chat completion in the shape of Ollama's /api/chat answer."""
+    choice = (data.get("choices") or [{}])[0]
+    usage = data.get("usage") or {}
+    return {
+        "message": {"content": (choice.get("message") or {}).get("content") or ""},
+        "prompt_eval_count": usage.get("prompt_tokens"),
+        "eval_count": usage.get("completion_tokens"),
+        "done_reason": choice.get("finish_reason"),
+    }
