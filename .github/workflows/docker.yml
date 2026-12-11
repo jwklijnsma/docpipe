@@ -119,9 +119,9 @@ jobs:
           printf '# -- replicas\nreplicaCount: 1\n' > "$RUNNER_TEMP/repos/owncast/values.yaml"
           printf 'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n' > "$RUNNER_TEMP/repos/owncast/templates/deployment.yaml"
           # The runner is shared: drop smoke-test containers a cancelled run left behind (they
-          # keep the name and port 8770 on the host network). Only ones from the docpipe:test image.
-          for c in $(docker ps -aq --filter label=docpipe-ci) \
-                   $(docker ps -aq --filter name='^docpipe$' --filter ancestor=docpipe:test); do
+          # keep the name and port 8770 on the host network). On this runner a container named
+          # docpipe is always one of ours (the real app runs in its own Podman LXC).
+          for c in $(docker ps -aq --filter label=docpipe-ci) $(docker ps -aq --filter name='^docpipe$'); do
             docker rm -f "$c" >/dev/null
           done
           # host network: the fake Ollama only listens on 127.0.0.1
