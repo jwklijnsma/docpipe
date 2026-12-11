@@ -79,3 +79,20 @@ For remote use prefer an SSH tunnel (`ssh -L 8770:localhost:8770 gpu-box`) or a
 TLS reverse proxy.
 
 To run the UI as a service, see [Container and systemd](../deploy/container.md).
+
+## Single sign-on behind a reverse proxy (authentik)
+
+Put the web UI behind a reverse proxy that does forward auth (for example Traefik's
+`forwardAuth` middleware with an authentik proxy provider) and tell docpipe which proxy to
+trust. Requests from that proxy that carry the signed-in user's name are let in without
+the access token; everything else still needs the token.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DOCPIPE_TRUSTED_PROXIES` | *(empty: SSO off)* | Comma-separated IPs/CIDRs of the reverse proxy, e.g. `192.168.1.10` |
+| `DOCPIPE_SSO_HEADER` | `X-authentik-username` | Header the proxy sets to the signed-in user |
+| `DOCPIPE_SSO_URL` | *(empty)* | Shown as **Sign in with SSO** on the token page, e.g. `https://docpipe.example.com/` |
+
+Only trust a proxy that **overwrites** the header on every request (Traefik does this
+for every header in `authResponseHeaders`), and make sure the app's port can't be
+reached around the proxy by anything you don't trust.
