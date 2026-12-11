@@ -114,7 +114,7 @@ jobs:
           OLLAMA="$(head -1 "$RUNNER_TEMP/fake.url")"
           echo "fake Ollama: $OLLAMA"
           # a small Helm chart to document
-          mkdir -p "$RUNNER_TEMP/repos/owncast/templates" "$RUNNER_TEMP/data"
+          mkdir -p "$RUNNER_TEMP/repos/owncast/templates"
           printf 'apiVersion: v2\nname: owncast\nversion: 0.1.0\nappVersion: "1.0"\ndescription: Streaming\n' > "$RUNNER_TEMP/repos/owncast/Chart.yaml"
           printf '# -- replicas\nreplicaCount: 1\n' > "$RUNNER_TEMP/repos/owncast/values.yaml"
           printf 'apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n' > "$RUNNER_TEMP/repos/owncast/templates/deployment.yaml"
@@ -125,10 +125,12 @@ jobs:
             docker rm -f "$c" >/dev/null
           done
           # host network: the fake Ollama only listens on 127.0.0.1
+          # /data on tmpfs: a host dir from the runner is not writable for the container user
+          # (self-hosted runner, different uid mapping), and the state is not needed afterwards
           docker run -d --name docpipe --label docpipe-ci=1 --network host --user "$(id -u):0" \
             --health-interval=2s --health-start-period=2s \
             -e DOCPIPE_WEB_TOKEN=ci-token -e DOCPIPE_OLLAMA_URL="$OLLAMA" \
-            -v "$RUNNER_TEMP/repos:/repos" -v "$RUNNER_TEMP/data:/data" \
+            -v "$RUNNER_TEMP/repos:/repos" --tmpfs /data:rw,mode=1777 \
             docpipe:test -c /config/config.yaml serve --root /repos --bind 127.0.0.1 --state-dir /data
           for i in $(seq 30); do
             [ "$(docker inspect -f '{{.State.Health.Status}}' docpipe)" = healthy ] && break
