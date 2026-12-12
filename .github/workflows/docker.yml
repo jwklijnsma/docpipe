@@ -108,8 +108,10 @@ jobs:
           set -euo pipefail
           docker run --rm docpipe:test --version
           # docpipe's own fake Ollama (from the test suite) on the runner
-          pip install -q requests pyyaml
-          nohup python3 tests/serve_fake_ollama.py > "$RUNNER_TEMP/fake.url" 2>&1 &
+          # the runner's Python is externally managed (PEP 668): use a venv
+          python3 -m venv "$RUNNER_TEMP/smoke-venv"
+          "$RUNNER_TEMP/smoke-venv/bin/pip" install -q requests pyyaml
+          nohup "$RUNNER_TEMP/smoke-venv/bin/python" tests/serve_fake_ollama.py > "$RUNNER_TEMP/fake.url" 2>&1 &
           for i in $(seq 20); do [ -s "$RUNNER_TEMP/fake.url" ] && break; sleep 0.5; done
           OLLAMA="$(head -1 "$RUNNER_TEMP/fake.url")"
           echo "fake Ollama: $OLLAMA"
