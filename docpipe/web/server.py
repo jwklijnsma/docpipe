@@ -45,6 +45,7 @@ from .uploads import Limits, UploadError, UploadStore
 
 import requests
 
+from . import netacl
 from .oidc import OIDC, OIDCError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -766,6 +767,8 @@ class Handler(BaseHTTPRequestHandler):
         auth = self.headers.get("Authorization", "")
         if auth.startswith("Bearer "):
             return auth[7:].strip()
+        if self._sso_on():  # the cookie belongs to the token login of the web page, which is off with SSO
+            return None
         jar = cookies.SimpleCookie()
         try:
             jar.load(self.headers.get("Cookie", ""))
@@ -773,6 +776,29 @@ class Handler(BaseHTTPRequestHandler):
             return None
         morsel = jar.get(COOKIE)
         return morsel.value if morsel else None
+
+    def _sso_on(self) -> bool:
+        """Single sign-on is set up (OIDC, or a login link for the proxy in front): the web page then offers only SSO."""
+        return self._oidc() is not None or bool(getattr(self.app, "sso_url", None))
+
+    def _token_ok(self, candidate: str | None) -> bool:
+        """The token is right and (when DOCPIPE_API_ALLOWED_IPS is set) the request comes from a listed address."""
+        if not self.app.check_token(candidate):
+            return False
+        if getattr(self.app, "token", None) is None:
+            return True
+        return netacl.ip_allowed(netacl.client_ip(self.client_address[0], self.headers))
+
+    def _web_token_login(self, candidate: str | None):
+        """The token login of the web page (token in the URL or the login form). Off while single sign-on is on;
+        scripts keep using `Authorization: Bearer`."""
+        if self._sso_on():
+            raise ApiError(403, "token login is off while single sign-on is on (scripts: Authorization: Bearer)")
+        if not self.app.check_token(candidate):
+            time.sleep(0.5)
+            raise ApiError(401, "wrong access token")
+        if not self._token_ok(candidate):
+            raise ApiError(403, "the access token may not be used from your IP address")
 
     def _cookie(self, token: str) -> str:
         return f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
@@ -818,7 +844,7 @@ class Handler(BaseHTTPRequestHandler):
     def _authed(self) -> bool:
         if self._oidc_user():
             return True
-        if self.app.check_token(self._token()):
+        if self._token_ok(self._token()):
             return True
         return self.app.sso_user(self.client_address[0], self.headers) is not None
 
@@ -887,12 +913,11 @@ class Handler(BaseHTTPRequestHandler):
                 self._check_post()
             if path == "/api/login" and method == "POST":
                 token = str(self._body().get("token") or "").strip()
-                if not self.app.check_token(token):
-                    time.sleep(0.5)
-                    raise ApiError(401, "wrong access token")
+                self._web_token_login(token)
                 return self._json(200, {"ok": True}, {"Set-Cookie": self._cookie(token)})
             if path == "/api/login-info" and method == "GET":
-                return self._json(200, {"sso_url": self.app.sso_url})
+                link = self.app.sso_url or ("/auth/login" if self._oidc() is not None else None)
+                return self._json(200, {"sso_url": link, "sso": self._sso_on()})
             if not self._authed():
                 raise ApiError(401, "access token required")
             return self._api(method, path, qs)
@@ -910,8 +935,7 @@ class Handler(BaseHTTPRequestHandler):
                 and "local" not in qs and not self._signed_in()):
             return self._send(302, b"", "text/plain", {"Location": "/auth/login"})
         if path == "/" and token:
-            if not self.app.check_token(token):
-                raise ApiError(401, "wrong access token")
+            self._web_token_login(token)
             return self._send(303, b"", "text/plain", {"Location": "/", "Set-Cookie": self._cookie(token)})
         self._send(200, (STATIC_DIR / name).read_bytes(), ctype)
 
